@@ -10,46 +10,25 @@ The naive approach — try every assignment — is O(a^t) where a is agents and 
 
 The CSP insight is: **most assignments are obviously wrong, and you can prove it without trying them**. An agent without the "rust" skill can never be assigned a Rust task. A task whose dependency hasn't been scheduled yet is blocked. These constraints prune the search tree *before* you branch, often reducing it by orders of magnitude.
 
-`constraint-schedule` implements three layers of pruning:
+`constraint-schedule` searches like this:
 
-1. **AC-3 (Arc Consistency):** Before search even starts, eliminate values from each task's domain that can never participate in any solution.
-2. **MRV (Minimum Remaining Values):** Always branch on the task with the fewest valid assignments first — fail fast on the hardest decisions.
-3. **Forward Checking:** After each assignment, immediately prune future tasks' domains. If any domain becomes empty, backtrack instantly.
+1. **Ordering:** earliest deadline first, then the fewest capable agents (MRV).
+2. **Backtracking:** choose a ready task and an agent, and start it as early as it fits.
+3. **Forward Checking:** if any remaining task can no longer meet its deadline, backtrack at once.
+
+The search is exhaustive, so "no schedule" is a real answer unless `timed_out` or `error` says otherwise. It is exponential: large tight problems run out of time.
 
 Then, once a valid schedule is found, **simulated annealing** optimizes it for soft preferences — agent affinity, load balancing, and deadline slack.
 
-```
-┌──────────────────────────────────────────────────────────┐
-│                    CSP Solver Pipeline                    │
-├──────────────────────────────────────────────────────────┤
-│                                                          │
-│  Tasks + Agents                                          │
-│       │                                                  │
-│       ▼                                                  │
-│  ┌─────────┐    ┌──────────┐    ┌──────────────────┐    │
-│  │  AC-3   │───▶│   MRV    │───▶│  Backtracking +  │    │
-│  │ Arc     │    │  Order   │    │  Forward Check   │    │
-│  │ Consist.│    │ (hardest │    │                  │    │
-│  └─────────┘    │  first)  │    │  Valid Schedule  │    │
-│                 └──────────┘    └───────┬──────────┘    │
-│                                         │                │
-│                                         ▼                │
-│                                ┌──────────────────┐     │
-│                                │  Simulated       │     │
-│                                │  Annealing       │     │
-│                                │  Optimizer       │     │
-│                                │                  │     │
-│                                │  Optimized       │     │
-│                                │  Schedule        │     │
-│                                └──────────────────┘     │
-└──────────────────────────────────────────────────────────┘
+```text
+Tasks + Agents → order → backtracking + forward check → valid schedule → simulated annealing
 ```
 
 ## Quick Start
 
 ```toml
 [dependencies]
-constraint-schedule = "0.1"
+constraint-schedule = "0.2"
 ```
 
 ```rust
@@ -104,7 +83,7 @@ fn main() {
 
 **Hard constraints** (violations make a schedule invalid):
 - **Capability match:** Agent must have all skills the task requires
-- **Capacity limits:** Agent can't exceed its concurrent task limit
+- **Capacity limits:** Agent can't run more tasks at once than its capacity (less its current load)
 - **Dependency ordering:** A task can't start until all its dependencies finish
 - **Deadlines:** A task must finish by its deadline
 
@@ -113,7 +92,7 @@ fn main() {
 - **Load balancing:** Distribute work evenly across agents
 - **Deadline slack:** Prefer schedules with more breathing room
 
-```rust
+```rust,ignore
 let constraints = Constraints::new(); // all hard constraints on, default weights
 
 // Or relax everything (for testing)
@@ -130,7 +109,7 @@ custom.deadline_slack_weight = 0.5; // slack matters less
 
 Tasks can declare dependencies on other tasks. The solver ensures that `t2` doesn't start until `t1` finishes:
 
-```rust
+```rust,ignore
 let tasks = vec![
     TaskSpec::new("design", vec!["arch".into()])
         .with_deadline(50).with_duration(10),
@@ -143,13 +122,13 @@ let tasks = vec![
 ];
 ```
 
-The MRV heuristic reorders tasks so that those with fewer capable agents are assigned first, and dependencies are naturally handled by the backtracking search.
+Tasks can be listed in any order: one is only placed after its dependencies.
 
 ### Agent Preferences
 
 Give agents preference scores for their skills. The optimizer will prefer assignments that maximize total preference:
 
-```rust
+```rust,ignore
 use std::collections::HashMap;
 
 let mut prefs = HashMap::new();
@@ -164,7 +143,7 @@ let agent = AgentProfile::new("alice", vec!["rust".into(), "python".into()], 3)
 
 The CSP solver finds *a valid* schedule. The optimizer finds *the best* schedule:
 
-```rust
+```rust,ignore
 use std::time::Duration;
 
 let optimizer = ScheduleOptimizer::new(Constraints::new())
@@ -191,9 +170,9 @@ Each move is validated against hard constraints before acceptance.
 
 ### Finding the Optimal Schedule
 
-For small problems, `solve_optimal` exhaustively searches all valid schedules:
+For small problems, `solve_optimal` searches exhaustively (if `timed_out`, it is only the best found):
 
-```rust
+```rust,ignore
 let result = solver.solve_optimal(&agents, &tasks);
 // Returns the lowest-cost valid schedule within the time budget
 ```
@@ -202,7 +181,7 @@ let result = solver.solve_optimal(&agents, &tasks);
 
 Check any schedule for violations:
 
-```rust
+```rust,ignore
 let checker = ConstraintChecker::new(Constraints::new());
 let violations = checker.check_schedule(&schedule, &agents, &tasks);
 for v in &violations {
@@ -217,7 +196,7 @@ assert!(schedule.is_valid(&agents, &tasks, &Constraints::new()));
 
 Find overlapping assignments for the same agent:
 
-```rust
+```rust,ignore
 let conflicts = schedule.find_conflicts();
 for c in &conflicts {
     println!("Conflict: {} and {} overlap on agent {}",
@@ -239,7 +218,7 @@ for c in &conflicts {
 | `Constraints` | `constraint` | Hard/soft constraint configuration |
 | `ConstraintChecker` | `constraint` | Validates schedules against constraints |
 | `ConstraintViolation` | `constraint` | A single constraint breach |
-| `CSPSolver` | `solver` | Backtracking solver with AC-3 and forward checking |
+| `CSPSolver` | `solver` | Backtracking solver with forward checking |
 | `SolverResult` | `solver` | Schedule + stats (nodes explored, time, timeout) |
 | `ScheduleOptimizer` | `optimize` | Simulated annealing optimizer |
 | `AnnealingConfig` | `optimize` | Temperature schedule and time budget |
@@ -247,7 +226,7 @@ for c in &conflicts {
 
 ### Key Methods
 
-```rust
+```text
 // AgentProfile
 AgentProfile::new("id", skills, capacity)
     .with_preferences(prefs)

@@ -26,7 +26,7 @@ impl Assignment {
 
     /// End time of this assignment.
     pub fn end_time(&self) -> u64 {
-        self.start_time + self.duration
+        self.start_time.saturating_add(self.duration)
     }
 }
 
@@ -88,7 +88,42 @@ impl Schedule {
         checker.check_schedule(self, agents, tasks).is_empty()
     }
 
-    /// Find conflicts in the schedule.
+    /// Most tasks `agent_id` runs at once during `[start, start + duration)`,
+    /// leaving out the task named `skip`.
+    pub(crate) fn peak_load(
+        &self,
+        agent_id: &str,
+        start: u64,
+        duration: u64,
+        skip: Option<&str>,
+    ) -> u32 {
+        let end = start.saturating_add(duration);
+        let busy: Vec<&Assignment> = self
+            .assignments
+            .iter()
+            .filter(|(id, a)| {
+                Some(id.as_str()) != skip
+                    && a.agent_id == agent_id
+                    && a.duration > 0
+                    && a.start_time < end
+                    && start < a.end_time()
+            })
+            .map(|(_, a)| a)
+            .collect();
+        // The load only rises where a task starts.
+        std::iter::once(start)
+            .chain(busy.iter().map(|a| a.start_time).filter(|&t| t > start))
+            .map(|t| {
+                busy.iter()
+                    .filter(|a| a.start_time <= t && t < a.end_time())
+                    .count() as u32
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Pairs of tasks that overlap on one agent. An overlap breaks a constraint
+    /// only if it exceeds the agent's capacity; see `is_valid`.
     pub fn find_conflicts(&self) -> Vec<ScheduleConflict> {
         let mut conflicts = Vec::new();
         let assignments: Vec<(&String, &Assignment)> = self.assignments.iter().collect();
