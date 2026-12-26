@@ -1,31 +1,51 @@
-//! CSP Solver with backtracking, forward checking, and AC-3.
+//! Exhaustive CSP solver with deadline forward checking.
 
 use crate::agent::AgentProfile;
 use crate::constraint::{ConstraintChecker, Constraints};
 use crate::schedule::Schedule;
 use crate::task::TaskSpec;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+/// Most tasks the solver accepts.
+pub const MAX_TASKS: usize = 1000;
 
 /// Result of the solver.
 #[derive(Debug)]
 pub struct SolverResult {
-    /// The found schedule, if any.
+    /// The found schedule, if any. `None` means there is none only when
+    /// `timed_out` is false and `error` is `None`.
     pub schedule: Option<Schedule>,
     /// Number of assignments explored.
     pub nodes_explored: u64,
     /// Time spent solving.
     pub elapsed: Duration,
-    /// Whether the solver exhausted its time budget.
+    /// The time budget ran out, so the search is incomplete: nothing is known
+    /// about schedules not found, or about optimality.
     pub timed_out: bool,
+    /// Why the input was not searched at all.
+    pub error: Option<String>,
 }
 
-/// CSP Solver using backtracking with forward checking and AC-3.
+/// CSP solver: backtracking over task order and agent, placing each task at the
+/// earliest time it fits. That covers every schedule that could matter.
 pub struct CSPSolver {
     /// Constraints to satisfy.
     pub constraints: Constraints,
     /// Time budget for solving.
     pub time_budget: Duration,
+}
+
+struct Search<'a> {
+    solver: &'a CSPSolver,
+    agents: &'a [AgentProfile],
+    tasks: &'a [TaskSpec],
+    checker: ConstraintChecker,
+    start: Instant,
+    optimal: bool,
+    best: Option<(f64, Schedule)>,
+    nodes: u64,
+    timed_out: bool,
 }
 
 impl CSPSolver {
@@ -51,536 +71,190 @@ impl CSPSolver {
 
     /// Solve the scheduling problem. Returns the first valid schedule found.
     pub fn solve(&self, agents: &[AgentProfile], tasks: &[TaskSpec]) -> SolverResult {
-        let start = Instant::now();
-        let checker = ConstraintChecker::new(self.constraints.clone());
-
-        // Build variable ordering: tasks sorted by MRV (fewest capable agents)
-        let task_order = self.order_tasks_mrv(tasks, agents);
-
-        // Build domain: for each task, list of valid (agent_id, start_time) pairs
-        let mut domains: HashMap<String, Vec<(String, u64)>> = HashMap::new();
-        for task in &task_order {
-            let mut domain = Vec::new();
-            for agent in agents {
-                if agent.has_capabilities(&task.required_capabilities) {
-                    // Generate possible start times
-                    let times = self.possible_start_times(task, &Schedule::new(), tasks);
-                    for t in times {
-                        domain.push((agent.id.clone(), t));
-                    }
-                }
-            }
-            // Sort by LCV (least constraining value) — heuristic: prefer agents with more remaining capacity
-            domain.sort_by(|a, b| {
-                let cap_a = agents
-                    .iter()
-                    .find(|ag| ag.id == a.0)
-                    .map(|ag| ag.capacity)
-                    .unwrap_or(0);
-                let cap_b = agents
-                    .iter()
-                    .find(|ag| ag.id == b.0)
-                    .map(|ag| ag.capacity)
-                    .unwrap_or(0);
-                cap_b.cmp(&cap_a) // Higher capacity first = least constraining
-            });
-            domains.insert(task.id.clone(), domain);
-        }
-
-        // Run AC-3 to prune domains
-        self.ac3(&mut domains, &task_order, agents, tasks);
-
-        let mut schedule = Schedule::new();
-        let mut nodes = 0u64;
-
-        let found = self.backtrack(
-            &task_order,
-            0,
-            &domains,
-            &mut schedule,
-            &checker,
-            agents,
-            tasks,
-            &mut nodes,
-            start,
-        );
-
-        SolverResult {
-            schedule: found,
-            nodes_explored: nodes,
-            elapsed: start.elapsed(),
-            timed_out: false,
-        }
+        self.run(agents, tasks, false)
     }
 
-    /// Solve and find the optimal schedule (lowest cost) within time budget.
+    /// Find the lowest-cost valid schedule. If `timed_out` is set, the result is
+    /// only the best found so far. Cost weights must not be negative.
     pub fn solve_optimal(&self, agents: &[AgentProfile], tasks: &[TaskSpec]) -> SolverResult {
-        let start = Instant::now();
-        let checker = ConstraintChecker::new(self.constraints.clone());
+        self.run(agents, tasks, true)
+    }
 
-        let task_order = self.order_tasks_mrv(tasks, agents);
-
-        let mut best_schedule: Option<Schedule> = None;
-        let mut best_cost = f64::INFINITY;
-        let mut nodes = 0u64;
-
-        // We do exhaustive search within time budget
-        let mut domains: HashMap<String, Vec<(String, u64)>> = HashMap::new();
-        for task in &task_order {
-            let mut domain = Vec::new();
-            for agent in agents {
-                if agent.has_capabilities(&task.required_capabilities) {
-                    let times = self.possible_start_times(task, &Schedule::new(), tasks);
-                    for t in times {
-                        domain.push((agent.id.clone(), t));
-                    }
-                }
-            }
-            domain.sort_by(|a, b| {
-                let cap_a = agents
-                    .iter()
-                    .find(|ag| ag.id == a.0)
-                    .map(|ag| ag.capacity)
-                    .unwrap_or(0);
-                let cap_b = agents
-                    .iter()
-                    .find(|ag| ag.id == b.0)
-                    .map(|ag| ag.capacity)
-                    .unwrap_or(0);
-                cap_b.cmp(&cap_a)
-            });
-            domains.insert(task.id.clone(), domain);
-        }
-
-        self.ac3(&mut domains, &task_order, agents, tasks);
-
-        self.backtrack_optimal(
-            &task_order,
-            0,
-            &domains,
-            &mut Schedule::new(),
-            &mut best_schedule,
-            &mut best_cost,
-            &checker,
+    fn run(&self, agents: &[AgentProfile], tasks: &[TaskSpec], optimal: bool) -> SolverResult {
+        let mut search = Search {
+            solver: self,
             agents,
             tasks,
-            &mut nodes,
-            start,
-        );
-
+            checker: ConstraintChecker::new(self.constraints.clone()),
+            start: Instant::now(),
+            optimal,
+            best: None,
+            nodes: 0,
+            timed_out: false,
+        };
+        let error = self.unsupported(agents, tasks, optimal);
+        if error.is_none() {
+            // Earliest deadline first, then most constrained (MRV).
+            let mut order = self.order_tasks_mrv(tasks, agents);
+            order.sort_by_key(|t| t.deadline);
+            search.place(&order, &mut Schedule::new());
+        }
         SolverResult {
-            schedule: best_schedule,
-            nodes_explored: nodes,
-            elapsed: start.elapsed(),
-            timed_out: start.elapsed() > self.time_budget,
+            schedule: search.best.map(|b| b.1),
+            nodes_explored: search.nodes,
+            elapsed: search.start.elapsed(),
+            timed_out: search.timed_out,
+            error,
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
-    fn backtrack(
+    fn unsupported(
         &self,
-        tasks: &[TaskSpec],
-        idx: usize,
-        domains: &HashMap<String, Vec<(String, u64)>>,
-        schedule: &mut Schedule,
-        checker: &ConstraintChecker,
         agents: &[AgentProfile],
-        all_tasks: &[TaskSpec],
-        nodes: &mut u64,
-        start: Instant,
-    ) -> Option<Schedule> {
-        if start.elapsed() > self.time_budget {
-            return None;
+        tasks: &[TaskSpec],
+        optimal: bool,
+    ) -> Option<String> {
+        if tasks.len() > MAX_TASKS {
+            return Some(format!("more than {MAX_TASKS} tasks is not supported"));
         }
-
-        if idx == tasks.len() {
-            return Some(schedule.clone());
+        let mut ids = HashSet::new();
+        if !tasks.iter().all(|t| ids.insert(&t.id)) {
+            return Some("two tasks have the same id".into());
         }
-
-        let task = &tasks[idx];
-        let domain = domains.get(&task.id)?;
-
-        // Filter domain by current schedule state (forward checking)
-        let valid_values: Vec<_> = domain
-            .iter()
-            .filter(|(agent_id, start_time)| {
-                self.is_consistent(task, agent_id, *start_time, schedule, agents, all_tasks)
-            })
-            .collect();
-
-        for (agent_id, start_time) in &valid_values {
-            *nodes += 1;
-            schedule.assign(&task.id, agent_id, *start_time, task.duration_estimate);
-
-            // Forward check: prune future domains
-            if self.forward_check(tasks, idx + 1, schedule, agents, all_tasks) {
-                let result = self.backtrack(
-                    tasks,
-                    idx + 1,
-                    domains,
-                    schedule,
-                    checker,
-                    agents,
-                    all_tasks,
-                    nodes,
-                    start,
-                );
-                if result.is_some() {
-                    return result;
-                }
-            }
-
-            schedule.unassign(&task.id);
+        let mut names = HashSet::new();
+        if !agents.iter().all(|a| names.insert(&a.id)) {
+            return Some("two agents have the same id".into());
         }
-
+        if self.constraints.dependency_ordering
+            && tasks
+                .iter()
+                .flat_map(|t| &t.dependencies)
+                .any(|d| !ids.contains(d))
+        {
+            return Some("a dependency names no task".into());
+        }
+        let c = &self.constraints;
+        let weights = [
+            c.preference_weight,
+            c.load_balance_weight,
+            c.deadline_slack_weight,
+        ];
+        if optimal
+            && (!weights.iter().all(|w| w.is_finite() && *w >= 0.0)
+                || agents
+                    .iter()
+                    .flat_map(|a| a.preferences.values())
+                    .any(|p| !p.is_finite()))
+        {
+            return Some("weights must be finite and not negative, preferences finite".into());
+        }
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn backtrack_optimal(
-        &self,
-        tasks: &[TaskSpec],
-        idx: usize,
-        domains: &HashMap<String, Vec<(String, u64)>>,
-        schedule: &mut Schedule,
-        best_schedule: &mut Option<Schedule>,
-        best_cost: &mut f64,
-        checker: &ConstraintChecker,
-        agents: &[AgentProfile],
-        all_tasks: &[TaskSpec],
-        nodes: &mut u64,
-        start: Instant,
-    ) {
-        if start.elapsed() > self.time_budget {
-            return;
-        }
-
-        if idx == tasks.len() {
-            let cost = checker.compute_cost(schedule, agents, all_tasks);
-            if cost < *best_cost {
-                *best_cost = cost;
-                *best_schedule = Some(schedule.clone());
-            }
-            return;
-        }
-
-        let task = &tasks[idx];
-        let domain = match domains.get(&task.id) {
-            Some(d) => d,
-            None => return,
-        };
-
-        let valid_values: Vec<_> = domain
-            .iter()
-            .filter(|(agent_id, start_time)| {
-                self.is_consistent(task, agent_id, *start_time, schedule, agents, all_tasks)
-            })
-            .collect();
-
-        for (agent_id, start_time) in &valid_values {
-            *nodes += 1;
-            schedule.assign(&task.id, agent_id, *start_time, task.duration_estimate);
-
-            if self.forward_check(tasks, idx + 1, schedule, agents, all_tasks) {
-                self.backtrack_optimal(
-                    tasks,
-                    idx + 1,
-                    domains,
-                    schedule,
-                    best_schedule,
-                    best_cost,
-                    checker,
-                    agents,
-                    all_tasks,
-                    nodes,
-                    start,
-                );
-            }
-
-            schedule.unassign(&task.id);
-        }
-    }
-
-    /// Check if an assignment is consistent with the current partial schedule.
-    fn is_consistent(
-        &self,
-        task: &TaskSpec,
-        agent_id: &str,
-        start_time: u64,
-        schedule: &Schedule,
-        agents: &[AgentProfile],
-        _all_tasks: &[TaskSpec],
-    ) -> bool {
-        let end_time = start_time + task.duration_estimate;
-
-        // Check capacity: count overlapping assignments for this agent
-        if self.constraints.capacity_limits {
-            let agent = match agents.iter().find(|a| a.id == agent_id) {
-                Some(a) => a,
-                None => return false,
-            };
-            let overlapping_count = schedule
-                .assignments
-                .values()
-                .filter(|a| {
-                    a.agent_id == agent_id
-                        && a.start_time < end_time
-                        && start_time < a.start_time + a.duration
-                })
-                .count() as u32;
-            if overlapping_count >= agent.capacity {
-                return false;
-            }
-        }
-
-        // Check time conflicts with same agent
-        for existing in schedule.assignments.values() {
-            if existing.agent_id == agent_id {
-                let existing_end = existing.start_time + existing.duration;
-                if start_time < existing_end && existing.start_time < end_time {
-                    return false;
-                }
-            }
-        }
-
-        // Check dependency ordering
-        if self.constraints.dependency_ordering {
-            for dep_id in &task.dependencies {
-                if let Some(dep_assignment) = schedule.assignments.get(dep_id) {
-                    let dep_end = dep_assignment.start_time + dep_assignment.duration;
-                    if start_time < dep_end {
-                        return false;
-                    }
-                } else {
-                    // Dependency not yet scheduled — cannot schedule this task
-                    return false;
-                }
-            }
-        }
-
-        // Check deadline
-        if self.constraints.deadline_enforcement && end_time > task.deadline {
-            return false;
-        }
-
-        // Check capability (already filtered by domain, but double-check)
-        if self.constraints.capability_match {
-            if let Some(agent) = agents.iter().find(|a| a.id == agent_id) {
-                if !agent.has_capabilities(&task.required_capabilities) {
-                    return false;
-                }
-            }
-        }
-
-        true
-    }
-
-    /// Forward checking: verify that future tasks still have valid options.
-    fn forward_check(
-        &self,
-        tasks: &[TaskSpec],
-        from_idx: usize,
-        schedule: &Schedule,
-        agents: &[AgentProfile],
-        all_tasks: &[TaskSpec],
-    ) -> bool {
-        for task in tasks.iter().skip(from_idx) {
-            let mut has_valid = false;
-
-            // Check dependencies first
-            if self.constraints.dependency_ordering {
-                let all_deps_met = task
-                    .dependencies
-                    .iter()
-                    .all(|dep_id| schedule.assignments.contains_key(dep_id));
-                if !all_deps_met && !task.dependencies.is_empty() {
-                    // Not all deps scheduled yet, but some might be
-                    // At least check that unscheduled deps aren't impossible
-                }
-            }
-
-            for agent in agents {
-                if !agent.has_capabilities(&task.required_capabilities) {
-                    continue;
-                }
-                // Check if there's any start time that works
-                let times = self.possible_start_times_for(task, schedule, all_tasks);
-                if !times.is_empty() {
-                    // Also check capacity
-                    let count = schedule
-                        .assignments
-                        .values()
-                        .filter(|a| a.agent_id == agent.id)
-                        .count() as u32;
-                    if count < agent.capacity {
-                        has_valid = true;
-                        break;
-                    }
-                }
-            }
-
-            if !has_valid && !task.dependencies.is_empty() {
-                // For tasks with dependencies, they might become valid later
-                // Only fail if all deps are already scheduled and still no valid assignment
-                let all_deps_scheduled = task
-                    .dependencies
-                    .iter()
-                    .all(|d| schedule.assignments.contains_key(d));
-                if all_deps_scheduled {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    /// AC-3 algorithm for arc consistency.
-    fn ac3(
-        &self,
-        domains: &mut HashMap<String, Vec<(String, u64)>>,
-        tasks: &[TaskSpec],
-        agents: &[AgentProfile],
-        _all_tasks: &[TaskSpec],
-    ) {
-        let _task_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
-        let mut queue: VecDeque<(String, String)> = VecDeque::new();
-
-        // Initialize queue with all arcs
-        for t1 in tasks {
-            for t2 in tasks {
-                if t1.id != t2.id {
-                    queue.push_back((t1.id.clone(), t2.id.clone()));
-                }
-            }
-        }
-
-        while let Some((xi, xj)) = queue.pop_front() {
-            if self.revise(domains, &xi, &xj, tasks, agents) {
-                if domains.get(&xi).map_or(true, |d| d.is_empty()) {
-                    return; // Domain wiped out
-                }
-                // Re-add arcs from neighbors
-                for task in tasks {
-                    if task.id != xi && task.id != xj {
-                        queue.push_back((task.id.clone(), xi.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    fn revise(
-        &self,
-        domains: &mut HashMap<String, Vec<(String, u64)>>,
-        xi: &str,
-        xj: &str,
-        tasks: &[TaskSpec],
-        _agents: &[AgentProfile],
-    ) -> bool {
-        let revised = false;
-
-        // Check if there are dependency constraints between xi and xj
-        let xi_task = match tasks.iter().find(|t| t.id == xi) {
-            Some(t) => t,
-            None => return false,
-        };
-
-        let _xj_task = match tasks.iter().find(|t| t.id == xj) {
-            Some(t) => t,
-            None => return false,
-        };
-
-        // For AC-3, we check if any value in xi's domain is consistent with at least
-        // one value in xj's domain. For scheduling, the main cross-task constraints
-        // are dependency ordering (handled separately) and agent capacity (global).
-        // We do a lightweight check here.
-
-        // If xj is a dependency of xi, prune xi start times that can't be after xj ends
-        if xi_task.dependencies.contains(&xj.to_string()) {
-            if let (Some(_xi_domain), Some(_xj_domain)) = (domains.get(xi), domains.get(xj)) {
-                let _max_xj_end = _xj_domain.iter().map(|(_, st)| *st).max().unwrap_or(0);
-                // xi must start after xj ends, but we need xj's duration to compute end
-                // This is a simplified check; full checking happens in backtracking
-                let _ = _max_xj_end;
-            }
-        }
-
-        revised
-    }
-
-    /// Order tasks by MRV (minimum remaining values): fewest domain options first.
+    /// Order tasks by MRV: fewest capable agents first.
     fn order_tasks_mrv(&self, tasks: &[TaskSpec], agents: &[AgentProfile]) -> Vec<TaskSpec> {
         let mut tasks: Vec<TaskSpec> = tasks.to_vec();
-        tasks.sort_by(|a, b| {
-            let count_a = agents
+        tasks.sort_by_cached_key(|t| {
+            agents
                 .iter()
-                .filter(|ag| ag.has_capabilities(&a.required_capabilities))
-                .count();
-            let count_b = agents
-                .iter()
-                .filter(|ag| ag.has_capabilities(&b.required_capabilities))
-                .count();
-            // Fewer capable agents = more constrained = schedule first
-            count_a.cmp(&count_b)
+                .filter(|ag| ag.has_capabilities(&t.required_capabilities))
+                .count()
         });
         tasks
     }
+}
 
-    /// Generate possible start times for a task.
-    fn possible_start_times(
-        &self,
-        task: &TaskSpec,
-        _schedule: &Schedule,
-        _all_tasks: &[TaskSpec],
-    ) -> Vec<u64> {
-        // Generate a set of candidate start times
-        let latest = task.deadline.saturating_sub(task.duration_estimate);
-
-        // For simplicity, generate times at regular intervals up to the deadline
-        let step = task.duration_estimate.clamp(1, 10);
-        let mut times = Vec::new();
-        let mut t = 0u64;
-        while t <= latest {
-            times.push(t);
-            t += step;
-            if t > 10000 {
-                break;
-            } // Safety limit
+impl Search<'_> {
+    /// The earliest end time of each unplaced task must not pass its deadline,
+    /// and its dependencies must be placed before it can be.
+    fn ready_at(&self, task: &TaskSpec, schedule: &Schedule) -> u64 {
+        if !self.solver.constraints.dependency_ordering {
+            return 0;
         }
-        if times.is_empty() {
-            times.push(0);
-        }
-        times
+        task.dependencies
+            .iter()
+            .filter_map(|d| schedule.get(d))
+            .map(|a| a.end_time())
+            .max()
+            .unwrap_or(0)
     }
 
-    /// Generate possible start times given a partial schedule.
-    fn possible_start_times_for(
-        &self,
-        task: &TaskSpec,
-        schedule: &Schedule,
-        _all_tasks: &[TaskSpec],
-    ) -> Vec<u64> {
-        let mut times = self.possible_start_times(task, schedule, _all_tasks);
-
-        // Filter by dependency constraints
-        if self.constraints.dependency_ordering {
-            let min_start = task.earliest_start(
-                &schedule
-                    .assignments
-                    .iter()
-                    .filter_map(|(id, a)| {
-                        if task.dependencies.contains(id) {
-                            Some((id.clone(), a.start_time + a.duration))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-            );
-            times.retain(|&t| t >= min_start);
+    /// Earliest start of `task` on `agent`, or `None` if it never fits there.
+    fn earliest(&self, task: &TaskSpec, agent: &AgentProfile, schedule: &Schedule) -> Option<u64> {
+        let c = &self.solver.constraints;
+        if c.capability_match && !agent.has_capabilities(&task.required_capabilities) {
+            return None;
         }
+        let ready = self.ready_at(task, schedule);
+        let duration = task.duration_estimate;
+        let start = if c.capacity_limits {
+            let limit = agent.remaining_capacity();
+            if limit == 0 {
+                return None;
+            }
+            std::iter::once(ready)
+                .chain(
+                    schedule
+                        .assignments
+                        .values()
+                        .filter(|a| a.agent_id == agent.id && a.end_time() > ready)
+                        .map(|a| a.end_time()),
+                )
+                .filter(|&t| schedule.peak_load(&agent.id, t, duration, None) < limit)
+                .min()?
+        } else {
+            ready
+        };
+        let end = start.checked_add(duration)?;
+        (!c.deadline_enforcement || end <= task.deadline).then_some(start)
+    }
 
-        times
+    /// Returns true when the search should stop.
+    fn place(&mut self, order: &[TaskSpec], schedule: &mut Schedule) -> bool {
+        if self.start.elapsed() > self.solver.time_budget {
+            self.timed_out = true;
+            return true;
+        }
+        if schedule.len() == order.len() {
+            let cost = self.checker.compute_cost(schedule, self.agents, self.tasks);
+            if self.best.as_ref().map_or(true, |b| cost < b.0) {
+                self.best = Some((cost, schedule.clone()));
+            }
+            return !self.optimal;
+        }
+        // Forward check: placing more tasks never lets another start earlier.
+        let hopeless = order
+            .iter()
+            .filter(|t| schedule.get(&t.id).is_none())
+            .any(|t| {
+                !self
+                    .agents
+                    .iter()
+                    .any(|a| self.earliest(t, a, schedule).is_some())
+            });
+        if hopeless {
+            return false;
+        }
+        for task in order {
+            let waiting = self.solver.constraints.dependency_ordering
+                && task.dependencies.iter().any(|d| schedule.get(d).is_none());
+            if schedule.get(&task.id).is_some() || waiting {
+                continue;
+            }
+            for i in 0..self.agents.len() {
+                let agent = &self.agents[i];
+                if let Some(start) = self.earliest(task, agent, schedule) {
+                    self.nodes += 1;
+                    schedule.assign(&task.id, &agent.id, start, task.duration_estimate);
+                    let stop = self.place(order, schedule);
+                    schedule.unassign(&task.id);
+                    if stop {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

@@ -49,6 +49,8 @@ pub struct OptimizationResult {
     pub accepted: u64,
     /// Time elapsed.
     pub elapsed: Duration,
+    /// Whether `schedule` satisfies the hard constraints.
+    pub valid: bool,
 }
 
 /// Schedule optimizer using simulated annealing with local search.
@@ -75,8 +77,8 @@ impl ScheduleOptimizer {
     }
 
     /// Optimize a schedule using simulated annealing.
-    /// The input schedule must be valid (satisfies hard constraints).
-    /// Returns an optimized schedule that also satisfies hard constraints.
+    /// Returns the cheapest valid schedule seen. If none was valid, the input is
+    /// returned unchanged with `valid` false.
     pub fn optimize(
         &self,
         schedule: &Schedule,
@@ -91,6 +93,7 @@ impl ScheduleOptimizer {
         let initial_cost = current_cost;
 
         let mut best = current.clone();
+        let mut valid = current.is_valid(agents, tasks, &self.constraints);
         let mut best_cost = current_cost;
 
         let mut temperature = self.config.initial_temperature;
@@ -99,12 +102,15 @@ impl ScheduleOptimizer {
 
         let mut rng = rand::rng();
 
-        while temperature > self.config.final_temperature {
+        'cooling: while temperature > self.config.final_temperature {
             if start.elapsed() > self.config.time_budget {
                 break;
             }
 
             for _ in 0..self.config.iterations_per_temp {
+                if iterations % 256 == 0 && start.elapsed() > self.config.time_budget {
+                    break 'cooling;
+                }
                 iterations += 1;
 
                 // Generate a neighbor
@@ -124,7 +130,8 @@ impl ScheduleOptimizer {
                     current_cost = neighbor_cost;
                     accepted += 1;
 
-                    if current_cost < best_cost {
+                    if !valid || current_cost < best_cost {
+                        valid = true;
                         best = current.clone();
                         best_cost = current_cost;
                     }
@@ -141,6 +148,7 @@ impl ScheduleOptimizer {
             iterations,
             accepted,
             elapsed: start.elapsed(),
+            valid,
         }
     }
 
@@ -199,10 +207,13 @@ impl ScheduleOptimizer {
 
             if let Some(assignment) = neighbor.assignments.get_mut(task_id) {
                 let shift: i64 = rng.random_range(-10..=10);
-                let new_start = (assignment.start_time as i64 + shift).max(0) as u64;
+                let new_start = assignment.start_time.saturating_add_signed(shift);
 
                 // Check deadline constraint
-                if new_start + task.duration_estimate <= task.deadline {
+                if new_start
+                    .checked_add(assignment.duration)
+                    .is_some_and(|end| end <= task.deadline)
+                {
                     assignment.start_time = new_start;
                 }
             }
@@ -282,7 +293,7 @@ mod tests {
         // Initial schedule: assign both to a2 (lower preference)
         let mut schedule = Schedule::new();
         schedule.assign("t1", "a2", 0, 10);
-        schedule.assign("t2", "a2", 10, 20);
+        schedule.assign("t2", "a2", 10, 10);
 
         (agents, tasks, schedule)
     }

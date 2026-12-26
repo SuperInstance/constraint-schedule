@@ -102,20 +102,19 @@ impl ConstraintChecker {
         }
 
         if self.constraints.capacity_limits {
-            let assigned_count = schedule
-                .assignments
-                .values()
-                .filter(|a| a.agent_id == agent.id)
-                .count() as u32;
-            if assigned_count >= agent.capacity {
+            let limit = agent.remaining_capacity();
+            let full = match schedule.get(&task.id) {
+                Some(a) => {
+                    schedule.peak_load(&agent.id, a.start_time, a.duration, Some(&task.id)) >= limit
+                }
+                None => limit == 0,
+            };
+            if full {
                 violations.push(ConstraintViolation {
                     constraint_name: "capacity_limits".into(),
                     task_id: task.id.clone(),
                     agent_id: agent.id.clone(),
-                    message: format!(
-                        "Agent {} at capacity ({}/{})",
-                        agent.id, assigned_count, agent.capacity
-                    ),
+                    message: format!("Agent {} has no free capacity", agent.id),
                 });
             }
         }
@@ -123,7 +122,7 @@ impl ConstraintChecker {
         if self.constraints.dependency_ordering {
             for dep_id in &task.dependencies {
                 if let Some(dep_assignment) = schedule.assignments.get(dep_id) {
-                    let dep_end = dep_assignment.start_time + dep_assignment.duration;
+                    let dep_end = dep_assignment.end_time();
                     if let Some(our_assignment) = schedule.assignments.get(&task.id) {
                         if our_assignment.start_time < dep_end {
                             violations.push(ConstraintViolation {
@@ -145,7 +144,7 @@ impl ConstraintChecker {
 
         if self.constraints.deadline_enforcement {
             if let Some(assignment) = schedule.assignments.get(&task.id) {
-                let end_time = assignment.start_time + assignment.duration;
+                let end_time = assignment.end_time();
                 if end_time > task.deadline {
                     violations.push(ConstraintViolation {
                         constraint_name: "deadline".into(),
@@ -178,10 +177,31 @@ impl ConstraintChecker {
             tasks.iter().map(|t| (t.id.as_str(), t)).collect();
 
         for (task_id, assignment) in &schedule.assignments {
+            let mut broken = |name: &str, message: String| {
+                violations.push(ConstraintViolation {
+                    constraint_name: name.into(),
+                    task_id: task_id.clone(),
+                    agent_id: assignment.agent_id.clone(),
+                    message,
+                });
+            };
             let task = match task_map.get(task_id.as_str()) {
                 Some(t) => t,
-                None => continue,
+                None => {
+                    broken("unknown_task", format!("Unknown task: {task_id}"));
+                    continue;
+                }
             };
+            if assignment.duration < task.duration_estimate {
+                broken("duration", "Shorter than the task needs".into());
+            }
+            if assignment
+                .start_time
+                .checked_add(assignment.duration)
+                .is_none()
+            {
+                broken("time_overflow", "Ends beyond the time range".into());
+            }
             let agent = match agent_map.get(assignment.agent_id.as_str()) {
                 Some(a) => a,
                 None => {
@@ -207,7 +227,7 @@ impl ConstraintChecker {
             }
 
             if self.constraints.deadline_enforcement {
-                let end = assignment.start_time + assignment.duration;
+                let end = assignment.end_time();
                 if end > task.deadline {
                     violations.push(ConstraintViolation {
                         constraint_name: "deadline".into(),
@@ -219,22 +239,19 @@ impl ConstraintChecker {
             }
         }
 
-        // Capacity check: count assignments per agent
+        // Capacity: tasks running at the same moment.
         if self.constraints.capacity_limits {
-            let mut counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
-            for assignment in schedule.assignments.values() {
-                *counts.entry(assignment.agent_id.as_str()).or_insert(0) += 1;
-            }
             for agent in agents {
-                let count = counts.get(agent.id.as_str()).copied().unwrap_or(0);
-                if count > agent.capacity {
+                let peak = schedule.peak_load(&agent.id, 0, u64::MAX, None);
+                if peak > agent.remaining_capacity() {
                     violations.push(ConstraintViolation {
                         constraint_name: "capacity_limits".into(),
                         task_id: "N/A".into(),
                         agent_id: agent.id.clone(),
                         message: format!(
-                            "Agent has {} tasks but capacity is {}",
-                            count, agent.capacity
+                            "Agent runs {} tasks at once, room for {}",
+                            peak,
+                            agent.remaining_capacity()
                         ),
                     });
                 }
@@ -246,8 +263,16 @@ impl ConstraintChecker {
             for task in tasks {
                 if let Some(our_assignment) = schedule.assignments.get(&task.id) {
                     for dep_id in &task.dependencies {
+                        if schedule.get(dep_id).is_none() {
+                            violations.push(ConstraintViolation {
+                                constraint_name: "dependency_ordering".into(),
+                                task_id: task.id.clone(),
+                                agent_id: our_assignment.agent_id.clone(),
+                                message: format!("Dependency {dep_id} is not scheduled"),
+                            });
+                        }
                         if let Some(dep_assignment) = schedule.assignments.get(dep_id) {
-                            let dep_end = dep_assignment.start_time + dep_assignment.duration;
+                            let dep_end = dep_assignment.end_time();
                             if our_assignment.start_time < dep_end {
                                 violations.push(ConstraintViolation {
                                     constraint_name: "dependency_ordering".into(),
@@ -294,23 +319,32 @@ impl ConstraintChecker {
             }
         }
 
-        // Load balance cost: variance in task counts
-        let mut counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
-        for assignment in schedule.assignments.values() {
-            *counts.entry(assignment.agent_id.as_str()).or_insert(0) += 1;
-        }
-        let avg = counts.values().copied().sum::<u32>() as f64 / counts.len().max(1) as f64;
-        let variance: f64 = counts.values().map(|c| (*c as f64 - avg).powi(2)).sum();
+        // Load balance cost: spread of task counts over all agents
+        let counts: Vec<f64> = agents
+            .iter()
+            .map(|a| {
+                schedule
+                    .assignments
+                    .values()
+                    .filter(|x| x.agent_id == a.id)
+                    .count() as f64
+            })
+            .collect();
+        let avg = counts.iter().sum::<f64>() / counts.len().max(1) as f64;
+        let variance: f64 = counts.iter().map(|c| (c - avg).powi(2)).sum();
         cost += self.constraints.load_balance_weight * variance;
 
         // Deadline slack cost: prefer schedules that finish earlier
         for (task_id, assignment) in &schedule.assignments {
             if let Some(task) = task_map.get(task_id.as_str()) {
-                let end = assignment.start_time + assignment.duration;
+                let end = assignment.end_time();
                 if end <= task.deadline {
                     let slack = task.deadline - end;
                     // Lower slack is worse; cost increases with less slack
                     cost += self.constraints.deadline_slack_weight * (1.0 / (slack as f64 + 1.0));
+                } else {
+                    let late = (end - task.deadline) as f64;
+                    cost += self.constraints.deadline_slack_weight * (1.0 + late);
                 }
             }
         }
@@ -398,10 +432,17 @@ mod tests {
                 duration: 10,
             },
         );
-        let violations = checker.check_assignment(&tasks[0], &agents[0], &schedule, &tasks);
-        assert!(violations
-            .iter()
-            .any(|v| v.constraint_name == "capacity_limits"));
+        // Capacity counts tasks running at once, so the start time matters.
+        let full = |s: &Schedule| {
+            checker
+                .check_assignment(&tasks[0], &agents[0], s, &tasks)
+                .iter()
+                .any(|v| v.constraint_name == "capacity_limits")
+        };
+        schedule.assign("t1", "a1", 5, 10);
+        assert!(full(&schedule));
+        schedule.assign("t1", "a1", 10, 10);
+        assert!(!full(&schedule));
     }
 
     #[test]

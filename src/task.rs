@@ -37,6 +37,7 @@ pub struct TaskSpec {
     /// Capabilities required to perform this task.
     pub required_capabilities: Vec<String>,
     /// Deadline as a timestamp (epoch seconds or arbitrary time unit).
+    /// `u64::MAX`, the default, means none.
     pub deadline: u64,
     /// Estimated duration in the same time unit as deadline.
     pub duration_estimate: u64,
@@ -54,7 +55,7 @@ impl TaskSpec {
         Self {
             id: id.into(),
             required_capabilities,
-            deadline: 0,
+            deadline: u64::MAX,
             duration_estimate: 1,
             dependencies: Vec::new(),
             priority: 0,
@@ -117,7 +118,7 @@ mod tests {
         let t = TaskSpec::new("t1", vec!["rust".into()]);
         assert_eq!(t.id, "t1");
         assert_eq!(t.required_capabilities, vec!["rust"]);
-        assert_eq!(t.deadline, 0);
+        assert_eq!(t.deadline, u64::MAX);
         assert_eq!(t.duration_estimate, 1);
         assert!(t.dependencies.is_empty());
         assert_eq!(t.priority, 0);

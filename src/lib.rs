@@ -1,15 +1,15 @@
 //! # constraint-schedule
 //!
-//! **Constraint-satisfaction scheduling for agent task allocation — CSP solver with AC-3, backtracking, forward checking, and simulated annealing optimization.**
+//! **Constraint-satisfaction scheduling for agent task allocation — Exhaustive CSP solver with forward checking, and simulated annealing optimization.**
 //!
 //! When a fleet of agents needs to handle a pile of tasks — each with skill requirements,
 //! deadlines, and dependencies — the combinatorial explosion of possible assignments makes
 //! brute force impossible. This crate treats scheduling as a Constraint Satisfaction Problem
 //! (CSP) and solves it with a layered pruning strategy:
 //!
-//! 1. **AC-3 (Arc Consistency)** prunes obviously impossible assignments before search
-//! 2. **MRV (Minimum Remaining Values)** always branches on the most constrained task first
-//! 3. **Backtracking with Forward Checking** detects dead ends early and backtracks instantly
+//! 1. **Ordering**: earliest deadline first, then the most constrained task (MRV)
+//! 2. **Backtracking** over task order and agent, each task at its earliest start
+//! 3. **Forward Checking** abandons a branch once any task can no longer meet its deadline
 //! 4. **Simulated Annealing** optimizes valid schedules for soft preferences (agent affinity, load balancing, deadline slack)
 //!
 //! # Quick Example
@@ -40,8 +40,12 @@
 //! - [`task`] — Task specifications with requirements, deadlines, and dependencies
 //! - [`constraint`] — Hard and soft constraint definitions and checking
 //! - [`schedule`] — Schedule representation and validation
-//! - [`solver`] — CSP solver with backtracking, forward checking, and AC-3
+//! - [`solver`] — CSP solver with backtracking and forward checking
 //! - [`optimize`] — Schedule optimizer using simulated annealing
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
 pub mod agent;
 pub mod constraint;
@@ -54,5 +58,5 @@ pub use agent::AgentProfile;
 pub use constraint::{ConstraintChecker, ConstraintViolation, Constraints};
 pub use optimize::{AnnealingConfig, OptimizationResult, ScheduleOptimizer};
 pub use schedule::{Assignment, ConflictType, Schedule, ScheduleConflict};
-pub use solver::{CSPSolver, SolverResult};
+pub use solver::{CSPSolver, SolverResult, MAX_TASKS};
 pub use task::{TaskSpec, TaskState};
