@@ -76,6 +76,12 @@ impl CSPSolver {
 
     /// Find the lowest-cost valid schedule. If `timed_out` is set, the result is
     /// only the best found so far. Cost weights must not be negative.
+    ///
+    /// The search is exhaustive and exponential (no cost bound or symmetry
+    /// breaking): it branches over every ready task, agent and start time, so
+    /// cost grows quickly with task count. A roster that is small (around seven
+    /// tasks) can already take millions of nodes and seconds against the
+    /// default 10 s budget; keep `time_budget` modest and handle `timed_out`.
     pub fn solve_optimal(&self, agents: &[AgentProfile], tasks: &[TaskSpec]) -> SolverResult {
         self.run(agents, tasks, true)
     }

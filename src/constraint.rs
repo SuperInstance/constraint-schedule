@@ -79,6 +79,10 @@ impl ConstraintChecker {
 
     /// Check a single proposed assignment (task → agent) against hard constraints.
     /// Returns a list of violations (empty if valid).
+    ///
+    /// The capacity check reads the task's existing assignment from `schedule`,
+    /// so it is only meaningful after the task is inserted. To check a proposed
+    /// placement before inserting it, use [`check_assignment_at`](Self::check_assignment_at).
     pub fn check_assignment(
         &self,
         task: &TaskSpec,
@@ -162,7 +166,96 @@ impl ConstraintChecker {
         violations
     }
 
+    /// Check a proposed assignment at an explicit start time and duration before
+    /// it is inserted into `schedule`.
+    ///
+    /// Unlike [`check_assignment`](Self::check_assignment), this evaluates the
+    /// capacity of a new placement at `[start, start + duration)` directly, so a
+    /// pre-insertion check and a post-insertion check agree. Any existing
+    /// assignment for `task.id` is ignored. A zero-duration placement does not
+    /// consume capacity.
+    pub fn check_assignment_at(
+        &self,
+        task: &TaskSpec,
+        agent: &AgentProfile,
+        start: u64,
+        duration: u64,
+        schedule: &Schedule,
+        _tasks: &[TaskSpec],
+    ) -> Vec<ConstraintViolation> {
+        let mut violations = Vec::new();
+
+        if self.constraints.capability_match && !agent.has_capabilities(&task.required_capabilities)
+        {
+            violations.push(ConstraintViolation {
+                constraint_name: "capability_match".into(),
+                task_id: task.id.clone(),
+                agent_id: agent.id.clone(),
+                message: format!(
+                    "Agent {} lacks capabilities: {:?}",
+                    agent.id, task.required_capabilities
+                ),
+            });
+        }
+
+        if self.constraints.capacity_limits {
+            let limit = agent.remaining_capacity();
+            let full = limit == 0
+                || (duration > 0
+                    && schedule.peak_load(&agent.id, start, duration, Some(&task.id)) >= limit);
+            if full {
+                violations.push(ConstraintViolation {
+                    constraint_name: "capacity_limits".into(),
+                    task_id: task.id.clone(),
+                    agent_id: agent.id.clone(),
+                    message: format!("Agent {} has no free capacity", agent.id),
+                });
+            }
+        }
+
+        if self.constraints.dependency_ordering {
+            for dep_id in &task.dependencies {
+                if let Some(dep_assignment) = schedule.assignments.get(dep_id) {
+                    let dep_end = dep_assignment.end_time();
+                    if start < dep_end {
+                        violations.push(ConstraintViolation {
+                            constraint_name: "dependency_ordering".into(),
+                            task_id: task.id.clone(),
+                            agent_id: agent.id.clone(),
+                            message: format!(
+                                "Task {} starts at {} but dependency {} ends at {}",
+                                task.id, start, dep_id, dep_end
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.constraints.deadline_enforcement {
+            let end = start.saturating_add(duration);
+            if end > task.deadline {
+                violations.push(ConstraintViolation {
+                    constraint_name: "deadline".into(),
+                    task_id: task.id.clone(),
+                    agent_id: agent.id.clone(),
+                    message: format!(
+                        "Task {} ends at {} but deadline is {}",
+                        task.id, end, task.deadline
+                    ),
+                });
+            }
+        }
+
+        violations
+    }
+
     /// Check an entire schedule for violations.
+    ///
+    /// Only assignments present in `schedule` are checked; tasks missing from it
+    /// are not reported. Use [`check_complete_schedule`](Self::check_complete_schedule)
+    /// when every task must also be scheduled. Assignments with `duration == 0`
+    /// do not count toward an agent's concurrent capacity.
     pub fn check_schedule(
         &self,
         schedule: &Schedule,
@@ -293,6 +386,34 @@ impl ConstraintChecker {
         violations
     }
 
+    /// Check an entire schedule for violations and completeness.
+    ///
+    /// Reports everything [`check_schedule`](Self::check_schedule) reports, plus
+    /// one `missing_task` violation for each task in `tasks` that has no
+    /// assignment. A scheduling problem is only satisfied when every task is
+    /// scheduled, so solver and optimizer results should be checked with this
+    /// method rather than with `check_schedule`, which tolerates partial
+    /// schedules.
+    pub fn check_complete_schedule(
+        &self,
+        schedule: &Schedule,
+        agents: &[AgentProfile],
+        tasks: &[TaskSpec],
+    ) -> Vec<ConstraintViolation> {
+        let mut violations = self.check_schedule(schedule, agents, tasks);
+        for task in tasks {
+            if !schedule.assignments.contains_key(&task.id) {
+                violations.push(ConstraintViolation {
+                    constraint_name: "missing_task".into(),
+                    task_id: task.id.clone(),
+                    agent_id: "N/A".into(),
+                    message: format!("Task {} is not scheduled", task.id),
+                });
+            }
+        }
+        violations
+    }
+
     /// Compute the soft cost of a schedule (lower = better).
     pub fn compute_cost(
         &self,
@@ -306,12 +427,16 @@ impl ConstraintChecker {
             tasks.iter().map(|t| (t.id.as_str(), t)).collect();
 
         let mut cost = 0.0;
+        // Sorted so summing is deterministic regardless of HashMap order.
+        let mut task_ids: Vec<&str> = schedule.assignments.keys().map(|k| k.as_str()).collect();
+        task_ids.sort_unstable();
 
         // Preference cost: prefer higher preference scores (negative = good)
-        for (task_id, assignment) in &schedule.assignments {
+        for task_id in &task_ids {
+            let assignment = &schedule.assignments[*task_id];
             if let (Some(agent), Some(task)) = (
                 agent_map.get(assignment.agent_id.as_str()),
-                task_map.get(task_id.as_str()),
+                task_map.get(task_id),
             ) {
                 let pref = agent.total_preference(&task.required_capabilities);
                 // We want to maximize preference, so cost = negative preference
@@ -335,8 +460,9 @@ impl ConstraintChecker {
         cost += self.constraints.load_balance_weight * variance;
 
         // Deadline slack cost: prefer schedules that finish earlier
-        for (task_id, assignment) in &schedule.assignments {
-            if let Some(task) = task_map.get(task_id.as_str()) {
+        for task_id in &task_ids {
+            let assignment = &schedule.assignments[*task_id];
+            if let Some(task) = task_map.get(task_id) {
                 let end = assignment.end_time();
                 if end <= task.deadline {
                     let slack = task.deadline - end;

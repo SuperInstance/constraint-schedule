@@ -6,6 +6,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/SuperInstance/constraint-schedule"
+homepage = "https://crates.io/crates/constraint-schedule"
 documentation = "https://docs.rs/constraint-schedule"
 description = "Constraint-satisfaction scheduling for agent task allocation — exhaustive CSP solver and simulated annealing"
 exclude = ["AGENT.md", "CLAUDE.md", "memory/", "target/"]

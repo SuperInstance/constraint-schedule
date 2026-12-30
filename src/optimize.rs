@@ -4,7 +4,7 @@ use crate::agent::AgentProfile;
 use crate::constraint::{ConstraintChecker, Constraints};
 use crate::schedule::Schedule;
 use crate::task::TaskSpec;
-use rand::Rng;
+use rand::{Rng, SeedableRng};
 use std::time::{Duration, Instant};
 
 /// Configuration for the simulated annealing optimizer.
@@ -77,13 +77,52 @@ impl ScheduleOptimizer {
     }
 
     /// Optimize a schedule using simulated annealing.
-    /// Returns the cheapest valid schedule seen. If none was valid, the input is
-    /// returned unchanged with `valid` false.
+    ///
+    /// Returns the cheapest valid schedule seen. A schedule counts as valid here
+    /// only when it is complete (every task is assigned) and satisfies the hard
+    /// constraints. If none was valid, the input is returned unchanged with
+    /// `valid` false.
+    ///
+    /// This method uses a thread-local random generator and a wall-clock
+    /// `time_budget`, so repeated calls can return different schedules. For
+    /// reproducible results use [`optimize_seeded`](Self::optimize_seeded).
     pub fn optimize(
         &self,
         schedule: &Schedule,
         agents: &[AgentProfile],
         tasks: &[TaskSpec],
+    ) -> OptimizationResult {
+        let mut rng = rand::rng();
+        self.run_annealing(schedule, agents, tasks, &mut rng, true)
+    }
+
+    /// Optimize a schedule with a fixed seed and an iteration-count budget.
+    ///
+    /// The same seed and the same input always produce the same schedule, costs
+    /// and iteration counts (only `elapsed` is wall-clock and may differ). The
+    /// stop condition is the configured temperature schedule
+    /// (`initial_temperature`, `final_temperature`, `cooling_rate`,
+    /// `iterations_per_temp`); `time_budget` is ignored so the result does not
+    /// depend on machine speed. Completeness is required for validity, as in
+    /// [`optimize`](Self::optimize).
+    pub fn optimize_seeded(
+        &self,
+        schedule: &Schedule,
+        agents: &[AgentProfile],
+        tasks: &[TaskSpec],
+        seed: u64,
+    ) -> OptimizationResult {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        self.run_annealing(schedule, agents, tasks, &mut rng, false)
+    }
+
+    fn run_annealing<R: Rng>(
+        &self,
+        schedule: &Schedule,
+        agents: &[AgentProfile],
+        tasks: &[TaskSpec],
+        rng: &mut R,
+        use_time_budget: bool,
     ) -> OptimizationResult {
         let start = Instant::now();
         let checker = ConstraintChecker::new(self.constraints.clone());
@@ -93,31 +132,37 @@ impl ScheduleOptimizer {
         let initial_cost = current_cost;
 
         let mut best = current.clone();
-        let mut valid = current.is_valid(agents, tasks, &self.constraints);
+        let mut valid = checker
+            .check_complete_schedule(&current, agents, tasks)
+            .is_empty();
         let mut best_cost = current_cost;
 
         let mut temperature = self.config.initial_temperature;
         let mut iterations = 0u64;
         let mut accepted = 0u64;
 
-        let mut rng = rand::rng();
-
         'cooling: while temperature > self.config.final_temperature {
-            if start.elapsed() > self.config.time_budget {
+            if use_time_budget && start.elapsed() > self.config.time_budget {
                 break;
             }
 
             for _ in 0..self.config.iterations_per_temp {
-                if iterations % 256 == 0 && start.elapsed() > self.config.time_budget {
+                if use_time_budget
+                    && iterations % 256 == 0
+                    && start.elapsed() > self.config.time_budget
+                {
                     break 'cooling;
                 }
                 iterations += 1;
 
                 // Generate a neighbor
-                let neighbor = self.generate_neighbor(&current, agents, tasks, &mut rng);
+                let neighbor = self.generate_neighbor(&current, agents, tasks, rng);
 
-                // Check if neighbor is valid
-                if !neighbor.is_valid(agents, tasks, &self.constraints) {
+                // Check if neighbor is valid and complete
+                if !checker
+                    .check_complete_schedule(&neighbor, agents, tasks)
+                    .is_empty()
+                {
                     continue;
                 }
 
@@ -166,7 +211,9 @@ impl ScheduleOptimizer {
             return neighbor;
         }
 
-        let task_ids: Vec<String> = neighbor.assignments.keys().cloned().collect();
+        let mut task_ids: Vec<String> = neighbor.assignments.keys().cloned().collect();
+        // Sorted so seeded runs pick the same task regardless of HashMap order.
+        task_ids.sort_unstable();
         let task_map: std::collections::HashMap<&str, &TaskSpec> =
             tasks.iter().map(|t| (t.id.as_str(), t)).collect();
         let agent_map: std::collections::HashMap<&str, &AgentProfile> =

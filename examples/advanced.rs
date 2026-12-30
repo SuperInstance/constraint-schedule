@@ -160,7 +160,7 @@ fn main() {
                 let bar: String = "·".repeat(bar_start) + &"█".repeat(bar_len.max(1));
                 println!(
                     "{:<15} → {:<10} {}",
-                    format!("{}", task_id),
+                    task_id.to_string(),
                     assignment.agent_id,
                     bar
                 );
@@ -214,7 +214,7 @@ fn main() {
                 let bar: String = "·".repeat(bar_start) + &"█".repeat(bar_len.max(1));
                 println!(
                     "{:<15} → {:<10} {}",
-                    format!("{}", task_id),
+                    task_id.to_string(),
                     assignment.agent_id,
                     bar
                 );

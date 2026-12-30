@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Current state of a task in the scheduling lifecycle.
+///
+/// Informational metadata only: [`TaskSpec::state`] is not consulted by the
+/// solver, cost function or optimizer, and the crate does not update it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskState {
     /// Task has not yet been assigned.
@@ -44,8 +47,14 @@ pub struct TaskSpec {
     /// IDs of tasks that must complete before this one can start.
     pub dependencies: Vec<String>,
     /// Priority level (higher = more important).
+    ///
+    /// Metadata only: the solver, cost function and optimizer do not read this
+    /// field.
     pub priority: u32,
     /// Current state of this task.
+    ///
+    /// Metadata only: the solver schedules a task regardless of its state and
+    /// does not update it.
     pub state: TaskState,
 }
 

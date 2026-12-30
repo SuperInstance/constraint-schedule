@@ -83,7 +83,7 @@ fn main() {
 
 **Hard constraints** (violations make a schedule invalid):
 - **Capability match:** Agent must have all skills the task requires
-- **Capacity limits:** Agent can't run more tasks at once than its capacity (less its current load)
+- **Capacity limits:** Agent can't run more tasks at once than its capacity (less its current load). Assignments with duration 0 do not consume capacity, so zero-duration tasks can share an instant.
 - **Dependency ordering:** A task can't start until all its dependencies finish
 - **Deadlines:** A task must finish by its deadline
 
@@ -123,6 +123,12 @@ let tasks = vec![
 ```
 
 Tasks can be listed in any order: one is only placed after its dependencies.
+
+### Task Metadata (Priority and State)
+
+`TaskSpec::priority` and `TaskSpec::state` are metadata only. The solver, cost
+function and optimizer do not read them, and the crate does not update `state`;
+calling `.with_priority(...)` is informational.
 
 ### Agent Preferences
 
@@ -166,11 +172,22 @@ The optimizer makes three types of moves:
 2. **Shift:** Change a task's start time (within deadline)
 3. **Swap:** Exchange two tasks' agent assignments
 
-Each move is validated against hard constraints before acceptance.
+Each move is validated against hard constraints before acceptance. A schedule is
+only accepted as `valid` when it is complete (every task assigned) and
+satisfies the hard constraints.
+
+`optimize` is unseeded and uses a wall-clock time budget, so repeated runs can
+return different schedules. For reproducible results call
+`optimize_seeded(&schedule, &agents, &tasks, seed)`: it uses a fixed RNG seed
+and stops after the configured temperature schedule instead of `time_budget`
+(same seed and input give the same schedule, costs and iteration counts; only
+`elapsed` is wall-clock).
 
 ### Finding the Optimal Schedule
 
 For small problems, `solve_optimal` searches exhaustively (if `timed_out`, it is only the best found):
+
+The exhaustive search is exponential, with no cost bound or symmetry breaking. Even a seven-task roster can explore millions of nodes and take seconds against the default 10 s budget, so choose `time_budget` with task count in mind and always check `timed_out`.
 
 ```rust,ignore
 let result = solver.solve_optimal(&agents, &tasks);
@@ -192,14 +209,35 @@ for v in &violations {
 assert!(schedule.is_valid(&agents, &tasks, &Constraints::new()));
 ```
 
-### Conflict Detection
-
-Find overlapping assignments for the same agent:
+`check_schedule` and `is_valid` only inspect the assignments present, so a
+partial (or empty) schedule with no rule violations passes. When every task must
+be scheduled, use `check_complete_schedule`, which adds a `missing_task`
+violation for each task without an assignment:
 
 ```rust,ignore
-let conflicts = schedule.find_conflicts();
-for c in &conflicts {
-    println!("Conflict: {} and {} overlap on agent {}",
+let complete_violations = checker.check_complete_schedule(&schedule, &agents, &tasks);
+let is_complete_and_valid = complete_violations.is_empty();
+```
+
+`ConstraintChecker::check_assignment` reads the start time and capacity
+position of an assignment already in the schedule. To check a proposed placement
+at a given start time and duration before inserting it, call
+`check_assignment_at(&task, &agent, start, duration, &schedule, &tasks)`;
+pre-insertion and post-insertion checks then agree.
+
+### Conflict Detection
+
+`find_conflicts` reports every pair of overlapping assignments on the same
+agent, regardless of capacity. An overlap is only a violation when it exceeds
+capacity, so use `find_overlaps` for a capacity-aware list:
+
+```rust,ignore
+for c in schedule.find_conflicts() {
+    println!("Overlap: {} and {} on agent {}",
+        c.task_ids.0, c.task_ids.1, c.agent_id);
+}
+for c in schedule.find_overlaps(&agents) {
+    println!("Conflict: {} and {} exceed capacity on agent {}",
         c.task_ids.0, c.task_ids.1, c.agent_id);
 }
 ```
@@ -248,7 +286,8 @@ task.latest_start()                    // latest to meet deadline
 schedule.assign("task", "agent", start, duration);
 schedule.unassign("task");
 schedule.get("task")                   // Option<&Assignment>
-schedule.find_conflicts()              // Vec<ScheduleConflict>
+schedule.find_conflicts()              // every same-agent overlap
+schedule.find_overlaps(&agents)        // overlaps that exceed capacity
 schedule.is_valid(&agents, &tasks, &constraints)
 
 // CSPSolver
@@ -261,11 +300,14 @@ solver.solve_optimal(&agents, &tasks)  // lowest-cost schedule
 // ScheduleOptimizer
 let optimizer = ScheduleOptimizer::new(constraints)
     .with_config(config);
-optimizer.optimize(&schedule, &agents, &tasks)
+optimizer.optimize(&schedule, &agents, &tasks)            // unseeded
+optimizer.optimize_seeded(&schedule, &agents, &tasks, seed) // deterministic
 
 // ConstraintChecker
 checker.check_assignment(&task, &agent, &schedule, &all_tasks)
+checker.check_assignment_at(&task, &agent, start, duration, &schedule, &all_tasks)
 checker.check_schedule(&schedule, &agents, &tasks)
+checker.check_complete_schedule(&schedule, &agents, &tasks)
 checker.compute_cost(&schedule, &agents, &tasks)
 ```
 

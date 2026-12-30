@@ -78,6 +78,13 @@ impl Schedule {
     }
 
     /// Check validity using a constraint checker.
+    ///
+    /// Only tasks present in the schedule are validated (a partial schedule can
+    /// be valid), and zero-duration assignments do not count toward an agent's
+    /// concurrent capacity. This matches
+    /// [`ConstraintChecker::check_schedule`](crate::constraint::ConstraintChecker::check_schedule);
+    /// use [`ConstraintChecker::check_complete_schedule`](crate::constraint::ConstraintChecker::check_complete_schedule)
+    /// when every task must also be scheduled.
     pub fn is_valid(
         &self,
         agents: &[crate::agent::AgentProfile],
@@ -122,8 +129,11 @@ impl Schedule {
             .unwrap_or(0)
     }
 
-    /// Pairs of tasks that overlap on one agent. An overlap breaks a constraint
-    /// only if it exceeds the agent's capacity; see `is_valid`.
+    /// Pairs of tasks that overlap on one agent, regardless of capacity.
+    ///
+    /// An overlap breaks a constraint only if it exceeds the agent's capacity;
+    /// use [`find_overlaps`](Self::find_overlaps) to filter by capacity, or
+    /// [`is_valid`](Self::is_valid) to check the whole schedule.
     pub fn find_conflicts(&self) -> Vec<ScheduleConflict> {
         let mut conflicts = Vec::new();
         let assignments: Vec<(&String, &Assignment)> = self.assignments.iter().collect();
@@ -144,6 +154,54 @@ impl Schedule {
                             id_a, id_b, a.agent_id
                         ),
                     });
+                }
+            }
+        }
+
+        conflicts
+    }
+
+    /// Same-agent time overlaps that actually exceed the agent's capacity.
+    ///
+    /// This is the capacity-aware counterpart of
+    /// [`find_conflicts`](Self::find_conflicts), which reports every same-agent
+    /// overlap. A pair is reported when, somewhere in its overlap, the agent
+    /// runs more tasks than `agent.remaining_capacity()` allows. Agents missing
+    /// from `agents` are treated as having zero capacity. Zero-duration
+    /// assignments do not consume capacity (see [`is_valid`](Self::is_valid)).
+    pub fn find_overlaps(&self, agents: &[crate::agent::AgentProfile]) -> Vec<ScheduleConflict> {
+        let mut conflicts = Vec::new();
+        let assignments: Vec<(&String, &Assignment)> = self.assignments.iter().collect();
+
+        for i in 0..assignments.len() {
+            for j in (i + 1)..assignments.len() {
+                let (id_a, a) = assignments[i];
+                let (id_b, b) = assignments[j];
+
+                if a.agent_id == b.agent_id && time_overlaps(a, b) {
+                    let limit = agents
+                        .iter()
+                        .find(|agent| agent.id == a.agent_id)
+                        .map(|agent| agent.remaining_capacity())
+                        .unwrap_or(0);
+                    let start = a.start_time.max(b.start_time);
+                    let end = a.end_time().min(b.end_time());
+                    let over = if end > start {
+                        self.peak_load(&a.agent_id, start, end - start, None) > limit
+                    } else {
+                        false
+                    };
+                    if over {
+                        conflicts.push(ScheduleConflict {
+                            task_ids: (id_a.clone(), id_b.clone()),
+                            agent_id: a.agent_id.clone(),
+                            conflict_type: ConflictType::TimeOverlap,
+                            message: format!(
+                                "Tasks {} and {} overlap beyond capacity on agent {}",
+                                id_a, id_b, a.agent_id
+                            ),
+                        });
+                    }
                 }
             }
         }
